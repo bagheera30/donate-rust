@@ -1,0 +1,4 @@
+target/
+data.json
+.git/
+k8s.yaml

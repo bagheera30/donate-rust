@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dukung Streamer</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#eef0f4; --muted:#9aa3b2; --accent:#ff5c8a; --ok:#3ccf8e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding:24px 16px; }
+  .card { width:100%; max-width:420px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:24px; }
+  h1 { font-size:22px; margin:0 0 4px; } .sub { color:var(--muted); margin:0 0 20px; font-size:14px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:14px 0 6px; }
+  input, textarea { width:100%; padding:12px; border-radius:10px; border:1px solid var(--line); background:#0f1115; color:var(--text); font-size:15px; font-family:inherit; }
+  textarea { resize:vertical; min-height:70px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  .chip { padding:8px 12px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--text); cursor:pointer; font-size:13px; }
+  .chip:hover { border-color:var(--accent); }
+  button.main { width:100%; margin-top:20px; padding:14px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-size:16px; font-weight:600; cursor:pointer; }
+  button.main:disabled { opacity:.5; cursor:default; }
+  .err { color:#ff7b7b; font-size:13px; margin-top:10px; min-height:1em; }
+  #qrbox { text-align:center; } #qr { background:#fff; padding:14px; border-radius:12px; display:inline-block; margin:12px 0; }
+  #qr img { display:block; width:240px; height:240px; image-rendering:pixelated; }
+  .total { font-size:28px; font-weight:700; } .note { color:var(--muted); font-size:13px; line-height:1.5; }
+  .status { margin-top:14px; padding:10px; border-radius:10px; background:#0f1115; font-size:14px; }
+  .paid { color:var(--ok); font-weight:600; } .hidden { display:none; }
+  a.link { color:var(--accent); font-size:14px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div id="formbox">
+    <h1 id="title">Dukung streamer</h1>
+    <p class="sub">Bayar pakai QRIS dari e-wallet atau m-banking apa saja.</p>
+    <label>Nama</label>
+    <input id="name" maxlength="40" placeholder="Anonim">
+    <label>Nominal (Rp)</label>
+    <input id="amount" type="number" inputmode="numeric" placeholder="10000">
+    <div class="chips">
+      <button class="chip" data-v="5000">5rb</button><button class="chip" data-v="10000">10rb</button>
+      <button class="chip" data-v="20000">20rb</button><button class="chip" data-v="50000">50rb</button>
+      <button class="chip" data-v="100000">100rb</button>
+    </div>
+    <label>Pesan</label>
+    <textarea id="message" maxlength="200" placeholder="Semangat streamingnya!"></textarea>
+    <button class="main" id="go">Buat QRIS</button>
+    <div class="err" id="err"></div>
+  </div>
+
+  <div id="qrbox" class="hidden">
+    <h1>Scan untuk bayar</h1>
+    <div id="qr"></div>
+    <div class="total" id="total"></div>
+    <p class="note" id="uniqNote"></p>
+    <p class="note">Nominal sudah terisi otomatis di aplikasi pembayaranmu. QR berlaku <b id="timer">15:00</b>.</p>
+    <div class="status" id="status">Menunggu konfirmasi pembayaran…</div>
+    <p><a href="/" class="link">Donasi lagi</a></p>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const rp = (n) => "Rp" + Number(n).toLocaleString("id-ID");
+let info = {};
+fetch("/api/info").then(r => r.json()).then(d => {
+  info = d; $("title").textContent = "Dukung " + d.streamerName;
+  $("amount").placeholder = "Min " + d.minAmount.toLocaleString("id-ID");
+  if (!d.ready) { $("go").disabled = true; $("err").textContent = "Donasi belum dibuka."; }
+});
+document.querySelectorAll(".chip").forEach(c => c.onclick = () => $("amount").value = c.dataset.v);
+
+$("go").onclick = async () => {
+  $("err").textContent = ""; $("go").disabled = true;
+  try {
+    const r = await fetch("/api/donate", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: $("name").value, amount: $("amount").value, message: $("message").value }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    showQR(d);
+  } catch (e) { $("err").textContent = e.message; $("go").disabled = false; }
+};
+
+function showQR(d) {
+  const q = qrcode(0, "M"); q.addData(d.payload); q.make();
+  $("qr").innerHTML = q.createImgTag(8, 0);
+  $("total").textContent = rp(d.total);
+  if (d.total !== d.amount) $("uniqNote").textContent = `Termasuk kode unik ${rp(d.total - d.amount)} supaya pembayaranmu mudah dicocokkan. Bayar persis sesuai nominal.`;
+  $("formbox").classList.add("hidden"); $("qrbox").classList.remove("hidden");
+  const tick = setInterval(() => {
+    const s = Math.max(0, Math.floor((d.expiresAt - Date.now()) / 1000));
+    $("timer").textContent = String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+    if (!s) clearInterval(tick);
+  }, 1000);
+  const poll = setInterval(async () => {
+    const s = await fetch("/api/donation/" + d.id).then(r => r.json()).catch(() => ({}));
+    if (s.status === "paid") { clearInterval(poll); clearInterval(tick); $("status").innerHTML = '<span class="paid">✓ Pembayaran diterima. Terima kasih!</span>'; $("qr").style.opacity = .3; }
+    else if (s.status === "rejected" || s.status === "expired") { clearInterval(poll); clearInterval(tick); $("status").textContent = s.status === "expired" ? "QR sudah kedaluwarsa." : "Pembayaran tidak ditemukan oleh streamer."; $("qr").style.opacity = .3; }
+  }, 4000);
+}
+</script>
+</body>
+</html>

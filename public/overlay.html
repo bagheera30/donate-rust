@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>Overlay</title>
+<style>
+  html, body { margin:0; background:transparent; overflow:hidden; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  #alert { position:fixed; left:50%; top:40px; transform:translate(-50%, -30px); opacity:0; transition:all .45s cubic-bezier(.2,.8,.2,1);
+    min-width:420px; max-width:720px; background:rgba(20,22,30,.92); border:3px solid #ff5c8a; border-radius:20px; padding:22px 28px; text-align:center; color:#fff;
+    box-shadow:0 10px 40px rgba(255,92,138,.35); }
+  #alert.show { opacity:1; transform:translate(-50%, 0); }
+  .who { font-size:28px; font-weight:800; } .who span { color:#ff5c8a; }
+  .msg { font-size:22px; margin-top:10px; line-height:1.35; word-wrap:break-word; }
+</style>
+</head>
+<body>
+<div id="alert"><div class="who" id="who"></div><div class="msg" id="msg"></div></div>
+<script>
+const key = new URLSearchParams(location.search).get("key") || "";
+let cfg = { tts: true, alertSeconds: 8 }, queue = [], busy = false;
+const rp = (n) => "Rp" + Number(n).toLocaleString("id-ID");
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+
+function beep() {
+  try {
+    const a = new (window.AudioContext || window.webkitAudioContext)();
+    [660, 880, 1100].forEach((f, i) => { const o = a.createOscillator(), g = a.createGain(); o.frequency.value = f; o.connect(g); g.connect(a.destination);
+      g.gain.setValueAtTime(.15, a.currentTime + i * .12); g.gain.exponentialRampToValueAtTime(.001, a.currentTime + i * .12 + .25);
+      o.start(a.currentTime + i * .12); o.stop(a.currentTime + i * .12 + .3); });
+  } catch {}
+}
+function speak(text) {
+  return new Promise(ok => {
+    if (!cfg.tts || !("speechSynthesis" in window)) return ok();
+    const u = new SpeechSynthesisUtterance(text); u.lang = "id-ID"; u.onend = ok; u.onerror = ok;
+    speechSynthesis.speak(u); setTimeout(ok, 20000);
+  });
+}
+async function next() {
+  if (busy || !queue.length) return; busy = true;
+  const d = queue.shift();
+  document.getElementById("who").innerHTML = `<span>${esc(d.name)}</span> donasi ${rp(d.total)}`;
+  document.getElementById("msg").textContent = d.message || "";
+  const el = document.getElementById("alert"); el.classList.add("show"); beep();
+  const start = Date.now();
+  await new Promise(r => setTimeout(r, 900));
+  await speak(`${d.name} donasi ${Number(d.total).toLocaleString("id-ID")} rupiah. ${d.message || ""}`);
+  const wait = cfg.alertSeconds * 1000 - (Date.now() - start); if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  el.classList.remove("show"); await new Promise(r => setTimeout(r, 600));
+  busy = false; next();
+}
+const es = new EventSource("/api/events?key=" + encodeURIComponent(key));
+es.addEventListener("config", e => cfg = JSON.parse(e.data));
+es.addEventListener("alert", e => { queue.push(JSON.parse(e.data)); next(); });
+</script>
+</body>
+</html>

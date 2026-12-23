@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin Donasi</title>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#eef0f4; --muted:#9aa3b2; --accent:#ff5c8a; --ok:#3ccf8e; --warn:#f5b84a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
+  .wrap { max-width:1000px; margin:0 auto; display:grid; gap:16px; grid-template-columns: 340px 1fr; }
+  @media (max-width:800px){ .wrap{ grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:12px 0 5px; }
+  input, textarea { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#0f1115; color:var(--text); font-family:inherit; font-size:14px; }
+  textarea { min-height:90px; font-family:ui-monospace,monospace; font-size:12px; }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  .check { display:flex; align-items:center; gap:8px; margin-top:12px; font-size:14px; } .check input { width:auto; }
+  button { padding:9px 12px; border-radius:8px; border:1px solid var(--line); background:#232833; color:var(--text); cursor:pointer; font-size:13px; }
+  button.pri { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button.ok { background:var(--ok); border-color:var(--ok); color:#06210f; font-weight:600; }
+  .msg { font-size:13px; margin-top:8px; min-height:1em; } .msg.e { color:#ff7b7b; } .msg.s { color:var(--ok); }
+  .qinfo { font-size:13px; color:var(--muted); margin-top:8px; line-height:1.5; }
+  .stats { display:flex; gap:12px; margin-bottom:12px; } .stat { flex:1; background:#0f1115; border-radius:10px; padding:12px; }
+  .stat b { display:block; font-size:20px; } .stat span { color:var(--muted); font-size:12px; }
+  .tabs { display:flex; gap:6px; margin-bottom:10px; } .tabs button.on { border-color:var(--accent); color:var(--accent); }
+  .don { border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:8px; display:flex; gap:12px; align-items:flex-start; }
+  .don .main { flex:1; min-width:0; } .don .amt { font-size:18px; font-weight:700; } .don .m { color:var(--muted); font-size:13px; word-wrap:break-word; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#232833; margin-left:6px; }
+  .badge.pending { background:#3a2f12; color:var(--warn); } .badge.paid { background:#0f3022; color:var(--ok); }
+  .acts { display:flex; flex-direction:column; gap:6px; }
+  .links { font-size:12px; color:var(--muted); word-break:break-all; line-height:1.6; } .links code { color:var(--text); }
+  .empty { color:var(--muted); font-size:14px; padding:20px 0; text-align:center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <div class="card">
+      <h2>QRIS statis kamu</h2>
+      <label>Upload gambar QR (screenshot/foto)</label>
+      <input type="file" id="qrfile" accept="image/*">
+      <label>…atau tempel isi QRIS (teks diawali 000201)</label>
+      <textarea id="qris" placeholder="00020101021126..."></textarea>
+      <div class="qinfo" id="qinfo"></div>
+      <label>Nama yang tampil di halaman donasi</label>
+      <input id="streamerName">
+      <div class="row">
+        <div><label>Min (Rp)</label><input id="minAmount" type="number"></div>
+        <div><label>Maks (Rp)</label><input id="maxAmount" type="number"></div>
+      </div>
+      <div class="row">
+        <div><label>Durasi alert (detik)</label><input id="alertSeconds" type="number"></div>
+      </div>
+      <label class="check"><input type="checkbox" id="uniqueCode"> Kode unik (+Rp1–99) biar gampang cocokin mutasi</label>
+      <label class="check"><input type="checkbox" id="tts"> Bacakan pesan (TTS) di overlay</label>
+      <div style="margin-top:14px" class="row"><button class="pri" id="save">Simpan</button><button id="test">Tes alert</button></div>
+      <div class="msg" id="msg"></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Link</h2>
+      <div class="links" id="links"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="stats">
+      <div class="stat"><b id="sCount">0</b><span>donasi masuk</span></div>
+      <div class="stat"><b id="sTotal">Rp0</b><span>total diterima</span></div>
+    </div>
+    <div class="tabs">
+      <button data-f="pending" class="on">Menunggu</button><button data-f="paid">Diterima</button><button data-f="all">Semua</button>
+    </div>
+    <div id="list"></div>
+  </div>
+</div>
+<script>
+const key = new URLSearchParams(location.search).get("key") || "";
+const $ = (id) => document.getElementById(id);
+const rp = (n) => "Rp" + Number(n).toLocaleString("id-ID");
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const api = (p, body) => fetch(p + (p.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key),
+  body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}).then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error); return d; });
+let state = null, filter = "pending", loadedConfig = false;
+
+async function load() {
+  try { state = await api("/api/admin/state"); }
+  catch (e) { document.body.innerHTML = '<p style="padding:30px">Key salah atau server mati. Buka link admin dari terminal.</p>'; return; }
+  const c = state.config;
+  if (!loadedConfig) {
+    $("qris").value = c.qris; $("streamerName").value = c.streamerName; $("minAmount").value = c.minAmount;
+    $("maxAmount").value = c.maxAmount; $("alertSeconds").value = c.alertSeconds; $("uniqueCode").checked = c.uniqueCode; $("tts").checked = c.tts;
+    loadedConfig = true;
+  }
+  const qi = state.qrisInfo;
+  $("qinfo").innerHTML = !qi ? "Belum ada QRIS." : qi.error ? `<span style="color:#ff7b7b">${esc(qi.error)}</span>` :
+    `✓ Merchant: <b>${esc(qi.merchantName)}</b> (${esc(qi.city)})${qi.isStatic ? "" : " — catatan: QR ini sudah dinamis"}`;
+  $("sCount").textContent = state.stats.count; $("sTotal").textContent = rp(state.stats.total);
+  render();
+}
+function render() {
+  const items = state.donations.filter(d => filter === "all" || d.status === filter);
+  $("list").innerHTML = items.length ? items.map(d => `
+    <div class="don">
+      <div class="main">
+        <div><b>${esc(d.name)}</b><span class="badge ${d.status}">${d.status}</span></div>
+        <div class="amt">${rp(d.total)}</div>
+        ${d.message ? `<div class="m">${esc(d.message)}</div>` : ""}
+        <div class="m">${new Date(d.createdAt).toLocaleString("id-ID")}</div>
+      </div>
+      <div class="acts">
+        ${d.status === "pending" ? `<button class="ok" data-a="confirm" data-id="${d.id}">Sudah masuk</button><button data-a="reject" data-id="${d.id}">Tolak</button>` : ""}
+        ${d.status === "paid" ? `<button data-a="replay" data-id="${d.id}">Putar ulang</button>` : ""}
+        ${d.status === "expired" || d.status === "rejected" ? `<button data-a="confirm" data-id="${d.id}">Tandai diterima</button>` : ""}
+      </div>
+    </div>`).join("") : '<div class="empty">Kosong</div>';
+}
+$("list").onclick = async (e) => {
+  const b = e.target.closest("button[data-a]"); if (!b) return;
+  b.disabled = true; try { await api(`/api/admin/${b.dataset.a}/${b.dataset.id}`, {}); } catch (err) { alert(err.message); } load();
+};
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tabs button").forEach(x => x.classList.remove("on")); b.classList.add("on"); filter = b.dataset.f; render();
+});
+$("save").onclick = async () => {
+  $("msg").className = "msg"; $("msg").textContent = "";
+  try {
+    await api("/api/admin/config", { qris: $("qris").value, streamerName: $("streamerName").value, minAmount: $("minAmount").value,
+      maxAmount: $("maxAmount").value, alertSeconds: $("alertSeconds").value, uniqueCode: $("uniqueCode").checked, tts: $("tts").checked });
+    $("msg").className = "msg s"; $("msg").textContent = "Tersimpan"; loadedConfig = false; load();
+  } catch (e) { $("msg").className = "msg e"; $("msg").textContent = e.message; }
+};
+$("test").onclick = () => api("/api/admin/test", {}).catch(e => alert(e.message));
+$("qrfile").onchange = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const img = new Image();
+  img.onload = () => {
+    const c = document.createElement("canvas"); const s = Math.min(1, 1600 / Math.max(img.width, img.height));
+    c.width = img.width * s; c.height = img.height * s; const x = c.getContext("2d"); x.drawImage(img, 0, 0, c.width, c.height);
+    const code = jsQR(x.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+    if (code && code.data) { $("qris").value = code.data; $("msg").className = "msg s"; $("msg").textContent = "QR terbaca — klik Simpan"; }
+    else { $("msg").className = "msg e"; $("msg").textContent = "QR tidak terbaca. Coba crop gambar ke area QR saja."; }
+  };
+  img.src = URL.createObjectURL(f);
+};
+const origin = location.origin;
+$("links").innerHTML = `Donasi (boleh dibagikan):<br><code>${origin}/</code><br><br>Overlay OBS (Browser Source, rahasia):<br><code>${origin}/overlay?key=${esc(key)}</code>`;
+
+const es = new EventSource("/api/events?role=admin&key=" + encodeURIComponent(key));
+es.addEventListener("update", load);
+load();
+</script>
+</body>
+</html>
