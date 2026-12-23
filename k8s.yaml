@@ -1,130 +1,119 @@
-# =====================================================================
-# Kubernetes untuk qris-donate — semua dalam satu file
-# Dipakai pipeline Jenkins. Baris image di bagian 3 diganti otomatis oleh Jenkins.
-#
-# Mau ganti IP aplikasi? Ubah 10.10.3.245 di bagian 5 DAN bagian 6.
-# Pastikan IP tidak dipakai perangkat lain & di luar jangkauan DHCP.
-# =====================================================================
-
-# ---------- 1. Namespace: "ruangan" khusus aplikasi ----------
+# QRIS Donate di Kubernetes. Di-deploy lewat Jenkins.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: qris-donate
 ---
-# ---------- 2. Storage: tempat simpan data donasi ----------
+# Tempat simpan data donasi (data.json), tidak hilang saat pod restart
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: qris-donate-data
   namespace: qris-donate
 spec:
-  accessModes: ["ReadWriteOnce"]
+  accessModes: [ReadWriteOnce]
   storageClassName: local-path
   resources:
     requests:
       storage: 100Mi
 ---
-# ---------- 3. Deployment: cara menjalankan aplikasi ----------
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: qris-donate
   namespace: qris-donate
-  labels: { app: qris-donate }
 spec:
-  # WAJIB 1 replica: data & koneksi alert (SSE) ada di dalam pod
-  replicas: 1
+  replicas: 1                             # WAJIB satu pod: data & alert ada di dalam pod
   strategy:
-    type: Recreate
+    type: Recreate                        # pod lama mati dulu, baru pod baru jalan
   selector:
-    matchLabels: { app: qris-donate }
+    matchLabels:
+      app: qris-donate
   template:
     metadata:
-      labels: { app: qris-donate }
+      labels:
+        app: qris-donate
     spec:
+      automountServiceAccountToken: false # pod tidak memegang kunci cluster
+      imagePullSecrets:
+        - name: dockerhub-pull            # kunci Docker Hub private, dibuat Jenkins
       securityContext:
         runAsNonRoot: true
-        runAsUser: 65532
+        runAsUser: 65532                  # user "nonroot" di image distroless
         runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile: { type: RuntimeDefault }
+        fsGroup: 65532                    # supaya bisa menulis ke /data
+        seccompProfile:
+          type: RuntimeDefault
       containers:
-        - name: app
-          # Diganti otomatis oleh Jenkins dengan image hasil build
-          image: bagheeraid/qris-donate:latest
-          imagePullPolicy: IfNotPresent
+        - name: qris-donate
+          image: bagheeraid/qris-donate:latest   # JANGAN diganti, diisi otomatis oleh Jenkins
           ports:
-            - { name: http, containerPort: 3000 }
+            - containerPort: 3000
           env:
-            - { name: HOST, value: "0.0.0.0" }
-            - { name: PORT, value: "3000" }
-            - { name: DATA_FILE, value: /data/data.json }
+            - name: DATA_FILE
+              value: /data/data.json
             - name: ADMIN_KEY
               valueFrom:
-                secretKeyRef: { name: qris-donate, key: ADMIN_KEY }
+                secretKeyRef:
+                  name: qris-donate       # admin key, dibuat Jenkins
+                  key: ADMIN_KEY
           volumeMounts:
-            - { name: data, mountPath: /data }
-          readinessProbe:
-            httpGet: { path: /healthz, port: http }
-            periodSeconds: 10
-          livenessProbe:
-            httpGet: { path: /healthz, port: http }
-            initialDelaySeconds: 5
-            periodSeconds: 20
-          resources:
-            requests: { cpu: 10m, memory: 16Mi }
-            limits: { memory: 64Mi }
+            - name: data
+              mountPath: /data
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
-            capabilities: { drop: ["ALL"] }
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 500m
+              memory: 64Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 20
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: qris-donate-data
 ---
-# ---------- 4. Service: alamat internal di dalam cluster ----------
-apiVersion: v1
-kind: Service
-metadata:
-  name: qris-donate
-  namespace: qris-donate
-spec:
-  selector: { app: qris-donate }
-  ports:
-    - { name: http, port: 80, targetPort: http }
----
-# ---------- 5. MetalLB: IP lokal untuk aplikasi ----------
-apiVersion: metallb.io/v1beta1
-kind: IPAddressPool
-metadata:
-  name: qris-donate-pool
-  namespace: metallb-system
-spec:
-  addresses:
-    - 10.10.3.245/32
----
-apiVersion: metallb.io/v1beta1
-kind: L2Advertisement
-metadata:
-  name: qris-donate-l2
-  namespace: metallb-system
-spec:
-  ipAddressPools:
-    - qris-donate-pool
----
-# ---------- 6. Service LoadBalancer: buka di http://10.10.3.245 ----------
 apiVersion: v1
 kind: Service
 metadata:
   name: qris-donate-lb
   namespace: qris-donate
   annotations:
-    metallb.io/loadBalancerIPs: 10.10.3.245
-    metallb.universe.tf/loadBalancerIPs: 10.10.3.245
+    metallb.io/loadBalancerIPs: 10.10.3.245   # IP aplikasi (portofolio pakai .244)
 spec:
   type: LoadBalancer
-  selector: { app: qris-donate }
+  selector:
+    app: qris-donate
   ports:
-    - { name: http, port: 80, targetPort: http }
+    - port: 80
+      targetPort: 3000
+---
+# Pagar jaringan: hanya port 3000 yang boleh dimasuki.
+# Pod tidak boleh keluar ke mana pun (aplikasi tidak butuh internet).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: qris-donate
+  namespace: qris-donate
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
+  egress: []
