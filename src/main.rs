@@ -1,5 +1,6 @@
 // Donasi QRIS (statis -> dinamis) untuk streamer — Rust, tanpa dependency.
 // Env: HOST (default 127.0.0.1), PORT (default 3000), DATA_FILE (default ./data.json)
+mod auth;
 mod json;
 mod qris;
 
@@ -17,6 +18,9 @@ const PENDING_TTL: i64 = 15 * 60 * 1000;
 const DONATE_HTML: &str = include_str!("../public/donate.html");
 const ADMIN_HTML: &str = include_str!("../public/admin.html");
 const OVERLAY_HTML: &str = include_str!("../public/overlay.html");
+const LOGIN_HTML: &str = include_str!("../public/login.html");
+const SESSION_TTL: i64 = 30 * 24 * 3600 * 1000; // login berlaku 30 hari
+const COOKIE: &str = "qd_session";
 
 // ---------- model ----------
 struct Config {
@@ -42,6 +46,7 @@ struct Donation {
 
 struct Db {
     admin_key: String,
+    password_hash: String,
     config: Config,
     donations: Vec<Donation>,
 }
@@ -88,6 +93,7 @@ impl Db {
     fn to_json(&self) -> Json {
         obj(vec![
             ("adminKey", s(&self.admin_key)),
+            ("passwordHash", s(&self.password_hash)),
             ("config", self.config.to_json()),
             ("donations", Json::Arr(self.donations.iter().map(|d| d.full()).collect())),
         ])
@@ -95,6 +101,7 @@ impl Db {
     fn load(path: &str) -> Db {
         let mut db = Db {
             admin_key: rand_hex(12),
+            password_hash: String::new(),
             config: Config { qris: String::new(), streamer_name: "Streamer".into(), min_amount: 1000, max_amount: 10_000_000, unique_code: true, tts: true, alert_seconds: 8 },
             donations: vec![],
         };
@@ -104,6 +111,7 @@ impl Db {
             Err(e) => { eprintln!("data file rusak ({}), mulai baru", e); return db; }
         };
         if let Some(k) = j.get("adminKey").and_then(|v| v.as_string()).filter(|k| !k.is_empty()) { db.admin_key = k; }
+        if let Some(h) = j.get("passwordHash").and_then(|v| v.as_string()) { db.password_hash = h; }
         if let Some(c) = j.get("config") {
             apply_config(&mut db.config, c, false).ok();
         }
@@ -139,9 +147,27 @@ struct App {
     data_file: String,
     admin_clients: Mutex<Vec<TcpStream>>,
     overlay_clients: Mutex<Vec<TcpStream>>,
+    sessions: Mutex<HashMap<String, i64>>, // token -> kedaluwarsa (ms)
 }
 
 impl App {
+    fn session_valid(&self, token: Option<&str>) -> bool {
+        let Some(t) = token else { return false };
+        let mut ss = self.sessions.lock().unwrap();
+        match ss.get(t) {
+            Some(&exp) if exp > now_ms() => true,
+            Some(_) => { ss.remove(t); false }
+            None => false,
+        }
+    }
+    fn new_session(&self) -> String {
+        let t = rand_hex(24);
+        let mut ss = self.sessions.lock().unwrap();
+        let now = now_ms();
+        ss.retain(|_, exp| *exp > now);
+        ss.insert(t.clone(), now + SESSION_TTL);
+        format!("{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", COOKIE, t, SESSION_TTL / 1000)
+    }
     fn save(&self, db: &Db) {
         let tmp = format!("{}.tmp", self.data_file);
         if fs::write(&tmp, db.to_json().to_string()).and_then(|_| fs::rename(&tmp, &self.data_file)).is_err() {
@@ -238,8 +264,14 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 // ---------- http ----------
 enum Resp {
     Json(u16, Json),
+    JsonCookie(u16, Json, String),
     Html(&'static str),
+    Redirect(&'static str),
     Sse(bool),
+}
+
+fn ok_json() -> Json {
+    obj(vec![("ok", Json::Bool(true))])
 }
 
 fn err(code: u16, m: &str) -> Resp {
@@ -247,10 +279,14 @@ fn err(code: u16, m: &str) -> Resp {
 }
 
 fn write_resp(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
-    let text = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 413 => "Payload Too Large", 503 => "Service Unavailable", _ => "Error" };
+    write_resp_h(stream, code, ctype, body, "");
+}
+
+fn write_resp_h(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
+    let text = match code { 200 => "OK", 302 => "Found", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 413 => "Payload Too Large", 503 => "Service Unavailable", _ => "Error" };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        code, text, ctype, body.len()
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n{}Connection: close\r\n\r\n",
+        code, text, ctype, body.len(), extra
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body)).and_then(|_| stream.flush());
 }
@@ -267,6 +303,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) {
     let (method, target) = (method.to_string(), target.to_string());
 
     let mut content_len = 0usize;
+    let mut session: Option<String> = None;
     let mut header_bytes = 0usize;
     loop {
         let mut h = String::new();
@@ -276,6 +313,12 @@ fn handle(mut stream: TcpStream, app: Arc<App>) {
         if let Some((k, v)) = h.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("cookie") {
+                for c in v.split(';') {
+                    if let Some((ck, cv)) = c.trim().split_once('=') {
+                        if ck == COOKIE { session = Some(cv.trim().to_string()); }
+                    }
+                }
             }
         }
     }
@@ -288,13 +331,15 @@ fn handle(mut stream: TcpStream, app: Arc<App>) {
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let q = parse_query(query);
 
-    let resp = match route(&app, &method, path, &q, &body) {
+    let resp = match route(&app, &method, path, &q, &body, session.as_deref()) {
         Ok(r) => r,
         Err(e) => err(400, &e),
     };
     match resp {
         Resp::Json(code, j) => write_resp(&mut stream, code, "application/json; charset=utf-8", j.to_string().as_bytes()),
+        Resp::JsonCookie(code, j, cookie) => write_resp_h(&mut stream, code, "application/json; charset=utf-8", j.to_string().as_bytes(), &format!("Set-Cookie: {}\r\n", cookie)),
         Resp::Html(h) => write_resp(&mut stream, 200, "text/html; charset=utf-8", h.as_bytes()),
+        Resp::Redirect(to) => write_resp_h(&mut stream, 302, "text/plain", b"", &format!("Location: {}\r\n", to)),
         Resp::Sse(admin) => {
             let cfg = App::overlay_cfg(&app.db.lock().unwrap().config);
             let head = format!(
@@ -310,7 +355,7 @@ fn handle(mut stream: TcpStream, app: Arc<App>) {
     }
 }
 
-fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body: &[u8]) -> Result<Resp, String> {
+fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body: &[u8], session: Option<&str>) -> Result<Resp, String> {
     let get = method == "GET";
     let post = method == "POST";
     let parse_body = || -> Result<Json, String> {
@@ -320,7 +365,15 @@ fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body:
 
     // halaman
     if get && (path == "/" || path == "/donate") { return Ok(Resp::Html(DONATE_HTML)); }
-    if get && path == "/admin" { return Ok(Resp::Html(ADMIN_HTML)); }
+    let logged_in = app.session_valid(session);
+    let key_ok = {
+        let key = app.db.lock().unwrap().admin_key.clone();
+        q.get("key").map(|k| auth::ct_eq(k.as_bytes(), key.as_bytes())).unwrap_or(false)
+    };
+    if get && path == "/login" { return Ok(Resp::Html(LOGIN_HTML)); }
+    if get && path == "/admin" {
+        return Ok(if logged_in || key_ok { Resp::Html(ADMIN_HTML) } else { Resp::Redirect("/login") });
+    }
     if get && path == "/overlay" { return Ok(Resp::Html(OVERLAY_HTML)); }
     if get && path == "/healthz" { return Ok(Resp::Json(200, obj(vec![("ok", Json::Bool(true))]))); }
 
@@ -376,14 +429,65 @@ fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body:
         });
     }
 
-    // admin & overlay
+    // ---------- login ----------
+    if get && path == "/api/auth/status" {
+        let setup = app.db.lock().unwrap().password_hash.is_empty();
+        return Ok(Resp::Json(200, obj(vec![("setup", Json::Bool(setup)), ("loggedIn", Json::Bool(logged_in))])));
+    }
+    if post && path == "/api/auth/setup" {
+        let b = parse_body()?;
+        let pw = b.get("password").and_then(|v| v.as_string()).unwrap_or_default();
+        if pw.chars().count() < 8 { return Ok(err(400, "Password minimal 8 karakter")); }
+        if pw.len() > 200 { return Ok(err(400, "Password terlalu panjang")); }
+        let hash = auth::hash_password(&pw, &rand_bytes(16));
+        let mut db = app.db.lock().unwrap();
+        if !db.password_hash.is_empty() { return Ok(err(403, "Password sudah pernah dibuat. Silakan login.")); }
+        db.password_hash = hash;
+        app.save(&db);
+        drop(db);
+        return Ok(Resp::JsonCookie(200, ok_json(), app.new_session()));
+    }
+    if post && path == "/api/auth/login" {
+        let b = parse_body()?;
+        let pw = b.get("password").and_then(|v| v.as_string()).unwrap_or_default();
+        let stored = app.db.lock().unwrap().password_hash.clone();
+        if stored.is_empty() { return Ok(err(400, "Password belum dibuat")); }
+        if pw.len() > 200 || !auth::verify_password(&pw, &stored) {
+            thread::sleep(Duration::from_secs(1)); // perlambat tebak-tebakan password
+            return Ok(err(401, "Password salah"));
+        }
+        return Ok(Resp::JsonCookie(200, ok_json(), app.new_session()));
+    }
+    if post && path == "/api/auth/logout" {
+        if let Some(t) = session { app.sessions.lock().unwrap().remove(t); }
+        return Ok(Resp::JsonCookie(200, ok_json(), format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", COOKIE)));
+    }
+
+    // ---------- admin & overlay: butuh login (atau ?key= untuk overlay OBS) ----------
     if path.starts_with("/api/admin") || path == "/api/events" {
-        let key = app.db.lock().unwrap().admin_key.clone();
-        if q.get("key").map(|k| k.as_str()) != Some(key.as_str()) {
-            return Ok(err(401, "Key salah"));
+        if !(logged_in || key_ok) {
+            return Ok(err(401, "Belum login"));
         }
     } else {
         return Ok(err(404, "Not found"));
+    }
+
+    if post && path == "/api/admin/password" {
+        let b = parse_body()?;
+        let old = b.get("old").and_then(|v| v.as_string()).unwrap_or_default();
+        let new = b.get("new").and_then(|v| v.as_string()).unwrap_or_default();
+        if new.chars().count() < 8 { return Ok(err(400, "Password baru minimal 8 karakter")); }
+        if new.len() > 200 { return Ok(err(400, "Password terlalu panjang")); }
+        let stored = app.db.lock().unwrap().password_hash.clone();
+        if !stored.is_empty() && !auth::verify_password(&old, &stored) {
+            thread::sleep(Duration::from_secs(1));
+            return Ok(err(400, "Password lama salah"));
+        }
+        let hash = auth::hash_password(&new, &rand_bytes(16));
+        let mut db = app.db.lock().unwrap();
+        db.password_hash = hash;
+        app.save(&db);
+        return Ok(Resp::Json(200, ok_json()));
     }
 
     if get && path == "/api/events" {
@@ -400,6 +504,8 @@ fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body:
         };
         let paid: Vec<&Donation> = db.donations.iter().filter(|d| d.status == "paid").collect();
         return Ok(Resp::Json(200, obj(vec![
+            ("overlayKey", s(&db.admin_key)),
+            ("hasPassword", Json::Bool(!db.password_hash.is_empty())),
             ("config", db.config.to_json()),
             ("qrisInfo", info),
             ("donations", Json::Arr(db.donations.iter().take(200).map(|d| d.full()).collect())),
@@ -459,11 +565,17 @@ fn main() {
         if k.len() >= 16 { db.admin_key = k; }
         else if !k.is_empty() { eprintln!("ADMIN_KEY terlalu pendek (min 16 karakter), diabaikan"); }
     }
+    // RESET_PASSWORD=true: hapus password admin (untuk lupa password), lalu buat lagi di /login
+    if matches!(env::var("RESET_PASSWORD").as_deref(), Ok("true") | Ok("1")) {
+        db.password_hash.clear();
+        eprintln!("RESET_PASSWORD aktif: password admin dihapus, buat password baru di /login");
+    }
     let app = Arc::new(App {
         db: Mutex::new(db),
         data_file,
         admin_clients: Mutex::new(vec![]),
         overlay_clients: Mutex::new(vec![]),
+        sessions: Mutex::new(HashMap::new()),
     });
     { let db = app.db.lock().unwrap(); app.save(&db); }
 
@@ -479,12 +591,9 @@ fn main() {
 
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| { eprintln!("Gagal bind {}: {}", addr, e); std::process::exit(1) });
-    let key = app.db.lock().unwrap().admin_key.clone();
     println!("\n=== Donasi QRIS siap di http://{} ===", addr);
     println!("Halaman donasi : /");
-    println!("Panel admin    : /admin?key={}", key);
-    println!("Overlay OBS    : /overlay?key={}", key);
-    println!("(Jangan bagikan link yang ada ?key=)\n");
+    println!("Panel admin    : /admin  (login pakai password; link overlay OBS ada di panel admin)\n");
 
     for conn in listener.incoming() {
         if let Ok(stream) = conn {

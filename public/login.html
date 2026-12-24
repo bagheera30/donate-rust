@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Login Admin</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#eef0f4; --muted:#9aa3b2; --accent:#ff5c8a; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); display:flex; align-items:center; justify-content:center; padding:16px; }
+  .card { width:100%; max-width:360px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:24px; }
+  h1 { font-size:20px; margin:0 0 6px; } p { color:var(--muted); font-size:14px; margin:0 0 18px; line-height:1.5; }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }
+  input { width:100%; padding:12px; border-radius:10px; border:1px solid var(--line); background:#0f1115; color:var(--text); font-size:15px; }
+  button { width:100%; margin-top:18px; padding:13px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; }
+  .err { color:#ff7b7b; font-size:13px; margin-top:10px; min-height:1em; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<form class="card" id="form">
+  <h1 id="title">Login Admin</h1>
+  <p id="desc">Masukkan password admin.</p>
+  <label>Password</label>
+  <input type="password" id="pw" autocomplete="current-password" required>
+  <div id="confirmBox" class="hidden">
+    <label>Ulangi password</label>
+    <input type="password" id="pw2" autocomplete="new-password">
+  </div>
+  <button id="btn">Masuk</button>
+  <div class="err" id="err"></div>
+</form>
+<script>
+const $ = (id) => document.getElementById(id);
+let setup = false;
+fetch("/api/auth/status").then(r => r.json()).then(d => {
+  if (d.loggedIn) { location.href = "/admin"; return; }
+  setup = d.setup;
+  if (setup) {
+    $("title").textContent = "Buat password admin";
+    $("desc").textContent = "Ini pertama kali panel admin dibuka. Buat password (minimal 8 karakter). Password ini yang dipakai untuk login selanjutnya.";
+    $("confirmBox").classList.remove("hidden");
+    $("pw").autocomplete = "new-password";
+    $("btn").textContent = "Simpan & masuk";
+  }
+  $("pw").focus();
+});
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("err").textContent = "";
+  if (setup && $("pw").value !== $("pw2").value) { $("err").textContent = "Password tidak sama"; return; }
+  $("btn").disabled = true;
+  try {
+    const r = await fetch(setup ? "/api/auth/setup" : "/api/auth/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("pw").value }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Gagal");
+    location.href = "/admin";
+  } catch (err) {
+    $("err").textContent = err.message;
+    $("btn").disabled = false;
+    $("pw").select();
+  }
+};
+</script>
+</body>
+</html>

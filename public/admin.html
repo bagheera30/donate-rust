@@ -62,6 +62,14 @@
     <div class="card" style="margin-top:16px">
       <h2>Link</h2>
       <div class="links" id="links"></div>
+      <div class="row" style="margin-top:10px"><button id="copyOverlay">Copy link overlay OBS</button></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Akun</h2>
+      <label>Password lama</label><input type="password" id="pwOld" autocomplete="current-password">
+      <label>Password baru (min 8 karakter)</label><input type="password" id="pwNew" autocomplete="new-password">
+      <div style="margin-top:12px" class="row"><button id="pwSave">Ganti password</button><button id="logout">Logout</button></div>
+      <div class="msg" id="pwMsg"></div>
     </div>
   </div>
 
@@ -77,17 +85,21 @@
   </div>
 </div>
 <script>
-const key = new URLSearchParams(location.search).get("key") || "";
+const key = new URLSearchParams(location.search).get("key") || ""; // opsional (cara lama)
+const withKey = (p) => key ? p + (p.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key) : p;
 const $ = (id) => document.getElementById(id);
 const rp = (n) => "Rp" + Number(n).toLocaleString("id-ID");
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-const api = (p, body) => fetch(p + (p.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key),
-  body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}).then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error); return d; });
+const api = (p, body) => fetch(withKey(p),
+  body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}).then(async r => {
+    if (r.status === 401) { location.href = "/login"; throw new Error("Belum login"); }
+    const d = await r.json(); if (!r.ok) throw new Error(d.error); return d; });
 let state = null, filter = "pending", loadedConfig = false;
 
 async function load() {
   try { state = await api("/api/admin/state"); }
-  catch (e) { document.body.innerHTML = '<p style="padding:30px">Key salah atau server mati. Buka link admin dari terminal.</p>'; return; }
+  catch (e) { if (e.message !== "Belum login") document.body.innerHTML = '<p style="padding:30px">Server tidak bisa dihubungi. Coba muat ulang halaman.</p>'; return; }
+  renderLinks();
   const c = state.config;
   if (!loadedConfig) {
     $("qris").value = c.qris; $("streamerName").value = c.streamerName; $("minAmount").value = c.minAmount;
@@ -146,9 +158,30 @@ $("qrfile").onchange = (e) => {
   img.src = URL.createObjectURL(f);
 };
 const origin = location.origin;
-$("links").innerHTML = `Donasi (boleh dibagikan):<br><code>${origin}/</code><br><br>Overlay OBS (Browser Source, rahasia):<br><code>${origin}/overlay?key=${esc(key)}</code>`;
+const overlayUrl = () => state ? `${origin}/overlay?key=${encodeURIComponent(state.overlayKey)}` : "";
+function renderLinks() {
+  $("links").innerHTML = `Donasi (boleh dibagikan):<br><code>${origin}/</code><br><br>Overlay OBS (Browser Source, rahasia):<br><code>${esc(overlayUrl())}</code>`;
+}
+$("copyOverlay").onclick = async () => {
+  const u = overlayUrl(); if (!u) return;
+  try { await navigator.clipboard.writeText(u); $("copyOverlay").textContent = "Tersalin ✓"; }
+  catch { prompt("Copy link ini:", u); }
+  setTimeout(() => $("copyOverlay").textContent = "Copy link overlay OBS", 2000);
+};
+$("pwSave").onclick = async () => {
+  $("pwMsg").className = "msg"; $("pwMsg").textContent = "";
+  try {
+    await api("/api/admin/password", { old: $("pwOld").value, new: $("pwNew").value });
+    $("pwOld").value = ""; $("pwNew").value = "";
+    $("pwMsg").className = "msg s"; $("pwMsg").textContent = "Password diganti";
+  } catch (e) { $("pwMsg").className = "msg e"; $("pwMsg").textContent = e.message; }
+};
+$("logout").onclick = async () => {
+  await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+  location.href = "/login";
+};
 
-const es = new EventSource("/api/events?role=admin&key=" + encodeURIComponent(key));
+const es = new EventSource(withKey("/api/events?role=admin"));
 es.addEventListener("update", load);
 load();
 </script>
