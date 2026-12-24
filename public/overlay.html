@@ -4,24 +4,36 @@
 <meta charset="utf-8">
 <title>Overlay</title>
 <style>
-  html, body { margin:0; background:transparent; overflow:hidden; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-  #alert { position:fixed; left:50%; top:40px; transform:translate(-50%, -30px); opacity:0; transition:all .45s cubic-bezier(.2,.8,.2,1);
-    min-width:420px; max-width:720px; background:rgba(20,22,30,.92); border:3px solid #ff5c8a; border-radius:20px; padding:22px 28px; text-align:center; color:#fff;
-    box-shadow:0 10px 40px rgba(255,92,138,.35); }
-  #alert.show { opacity:1; transform:translate(-50%, 0); }
-  .who { font-size:28px; font-weight:800; } .who span { color:#ff5c8a; }
-  .msg { font-size:22px; margin-top:10px; line-height:1.35; word-wrap:break-word; }
+  html, body { margin:0; background:transparent; overflow:hidden; }
 </style>
+<!-- CSS kustom dari panel admin -->
+<style id="customCss"></style>
 </head>
 <body>
-<div id="alert"><div class="who" id="who"></div><div class="msg" id="msg"></div></div>
+<div id="alert"></div>
 <script>
 const key = new URLSearchParams(location.search).get("key") || "";
-let cfg = { tts: true, alertSeconds: 8 }, queue = [], busy = false;
+let cfg = { tts: true, alertSeconds: 8, alertHtml: "", alertCss: "", ttsVoice: "", ttsRate: 1, ttsPitch: 1, ttsVolume: 1, ttsText: "", beep: true };
+let queue = [], busy = false;
+
 const rp = (n) => "Rp" + Number(n).toLocaleString("id-ID");
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 
+// Isi placeholder {{name}} {{amount}} {{message}}. Nilai dari donatur selalu di-escape.
+function fill(tpl, d, forHtml) {
+  const v = {
+    name: d.name || "Anonim",
+    amount: forHtml ? rp(d.total) : Number(d.total).toLocaleString("id-ID"),
+    amount_number: String(d.total),
+    message: d.message || "",
+  };
+  return String(tpl).replace(/\{\{\s*(name|amount_number|amount|message)\s*\}\}/g, (_, k) => forHtml ? esc(v[k]) : v[k]);
+}
+
+function applyCss() { document.getElementById("customCss").textContent = cfg.alertCss || ""; }
+
 function beep() {
+  if (!cfg.beep) return;
   try {
     const a = new (window.AudioContext || window.webkitAudioContext)();
     [660, 880, 1100].forEach((f, i) => { const o = a.createOscillator(), g = a.createGain(); o.frequency.value = f; o.connect(g); g.connect(a.destination);
@@ -29,28 +41,61 @@ function beep() {
       o.start(a.currentTime + i * .12); o.stop(a.currentTime + i * .12 + .3); });
   } catch {}
 }
+
+// ---------- Suara (TTS) ----------
+function pickVoice() {
+  const vs = ("speechSynthesis" in window) ? speechSynthesis.getVoices() : [];
+  if (cfg.ttsVoice) { const v = vs.find(v => v.name === cfg.ttsVoice); if (v) return v; }
+  return vs.find(v => /^id(-|_|$)/i.test(v.lang)) || null;
+}
 function speak(text) {
   return new Promise(ok => {
-    if (!cfg.tts || !("speechSynthesis" in window)) return ok();
-    const u = new SpeechSynthesisUtterance(text); u.lang = "id-ID"; u.onend = ok; u.onerror = ok;
-    speechSynthesis.speak(u); setTimeout(ok, 20000);
+    if (!cfg.tts || !("speechSynthesis" in window) || !text.trim()) return ok();
+    const u = new SpeechSynthesisUtterance(text);
+    const v = pickVoice();
+    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "id-ID"; }
+    u.rate = cfg.ttsRate; u.pitch = cfg.ttsPitch; u.volume = cfg.ttsVolume;
+    u.onend = ok; u.onerror = ok;
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+    setTimeout(ok, 30000);
   });
 }
+// Laporkan daftar suara yang ada di komputer ini (OBS) ke panel admin
+let lastVoices = "";
+function reportVoices() {
+  if (!("speechSynthesis" in window)) return;
+  const list = speechSynthesis.getVoices().map(v => ({ name: v.name, lang: v.lang }));
+  const sig = JSON.stringify(list);
+  if (sig === lastVoices) return;
+  lastVoices = sig;
+  fetch("/api/admin/voices?key=" + encodeURIComponent(key), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voices: list }),
+  }).catch(() => {});
+}
+if ("speechSynthesis" in window) {
+  speechSynthesis.onvoiceschanged = reportVoices;
+  setTimeout(reportVoices, 500); setTimeout(reportVoices, 3000);
+}
+
+// ---------- Antrian alert ----------
 async function next() {
   if (busy || !queue.length) return; busy = true;
   const d = queue.shift();
-  document.getElementById("who").innerHTML = `<span>${esc(d.name)}</span> donasi ${rp(d.total)}`;
-  document.getElementById("msg").textContent = d.message || "";
-  const el = document.getElementById("alert"); el.classList.add("show"); beep();
+  const el = document.getElementById("alert");
+  el.innerHTML = fill(cfg.alertHtml, d, true);
+  void el.offsetWidth; // supaya animasi CSS jalan
+  el.classList.add("show"); beep();
   const start = Date.now();
   await new Promise(r => setTimeout(r, 900));
-  await speak(`${d.name} donasi ${Number(d.total).toLocaleString("id-ID")} rupiah. ${d.message || ""}`);
+  await speak(fill(cfg.ttsText, d, false));
   const wait = cfg.alertSeconds * 1000 - (Date.now() - start); if (wait > 0) await new Promise(r => setTimeout(r, wait));
   el.classList.remove("show"); await new Promise(r => setTimeout(r, 600));
+  el.innerHTML = "";
   busy = false; next();
 }
+
 const es = new EventSource("/api/events?key=" + encodeURIComponent(key));
-es.addEventListener("config", e => cfg = JSON.parse(e.data));
+es.addEventListener("config", e => { cfg = Object.assign(cfg, JSON.parse(e.data)); applyCss(); reportVoices(); });
 es.addEventListener("alert", e => { queue.push(JSON.parse(e.data)); next(); });
 </script>
 </body>

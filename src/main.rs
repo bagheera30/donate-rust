@@ -22,6 +22,33 @@ const LOGIN_HTML: &str = include_str!("../public/login.html");
 const SESSION_TTL: i64 = 30 * 24 * 3600 * 1000; // login berlaku 30 hari
 const COOKIE: &str = "qd_session";
 
+// Tampilan & suara bawaan alert. Placeholder: {{name}} {{amount}} {{message}}
+const DEFAULT_ALERT_HTML: &str = r#"<div class="box">
+  <div class="who"><span class="name">{{name}}</span> donasi {{amount}}</div>
+  <div class="msg">{{message}}</div>
+</div>"#;
+const DEFAULT_ALERT_CSS: &str = r#"/* #alert = wadah alert. Class .show ditambahkan saat alert tampil. */
+#alert {
+  position: fixed; left: 50%; top: 40px;
+  transform: translate(-50%, -30px); opacity: 0;
+  transition: all .45s cubic-bezier(.2,.8,.2,1);
+}
+#alert.show { opacity: 1; transform: translate(-50%, 0); }
+
+.box {
+  min-width: 420px; max-width: 720px;
+  background: rgba(20,22,30,.92);
+  border: 3px solid #ff5c8a; border-radius: 20px;
+  padding: 22px 28px; text-align: center; color: #fff;
+  box-shadow: 0 10px 40px rgba(255,92,138,.35);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.who  { font-size: 28px; font-weight: 800; }
+.name { color: #ff5c8a; }
+.msg  { font-size: 22px; margin-top: 10px; line-height: 1.35; word-wrap: break-word; }
+.msg:empty { display: none; }"#;
+const DEFAULT_TTS_TEXT: &str = "{{name}} donasi {{amount}} rupiah. {{message}}";
+
 // ---------- model ----------
 struct Config {
     qris: String,
@@ -31,6 +58,14 @@ struct Config {
     unique_code: bool,
     tts: bool,
     alert_seconds: i64,
+    alert_html: String, // tampilan alert kustom (kosong = bawaan)
+    alert_css: String,
+    tts_voice: String,  // nama suara (kosong = otomatis, bahasa Indonesia)
+    tts_rate: f64,      // kecepatan 0.5 - 2
+    tts_pitch: f64,     // nada 0 - 2
+    tts_volume: f64,    // volume 0 - 1
+    tts_text: String,   // kalimat yang dibacakan (kosong = bawaan)
+    beep: bool,         // bunyi "ting" saat alert muncul
 }
 
 struct Donation {
@@ -85,6 +120,10 @@ impl Config {
             ("minAmount", n(self.min_amount)), ("maxAmount", n(self.max_amount)),
             ("uniqueCode", Json::Bool(self.unique_code)), ("tts", Json::Bool(self.tts)),
             ("alertSeconds", n(self.alert_seconds)),
+            ("alertHtml", s(&self.alert_html)), ("alertCss", s(&self.alert_css)),
+            ("ttsVoice", s(&self.tts_voice)), ("ttsRate", Json::Num(self.tts_rate)),
+            ("ttsPitch", Json::Num(self.tts_pitch)), ("ttsVolume", Json::Num(self.tts_volume)),
+            ("ttsText", s(&self.tts_text)), ("beep", Json::Bool(self.beep)),
         ])
     }
 }
@@ -102,7 +141,8 @@ impl Db {
         let mut db = Db {
             admin_key: rand_hex(12),
             password_hash: String::new(),
-            config: Config { qris: String::new(), streamer_name: "Streamer".into(), min_amount: 1000, max_amount: 10_000_000, unique_code: true, tts: true, alert_seconds: 8 },
+            config: Config { qris: String::new(), streamer_name: "Streamer".into(), min_amount: 1000, max_amount: 10_000_000, unique_code: true, tts: true, alert_seconds: 8, alert_html: String::new(), alert_css: String::new(),
+                tts_voice: String::new(), tts_rate: 1.0, tts_pitch: 1.0, tts_volume: 1.0, tts_text: String::new(), beep: true },
             donations: vec![],
         };
         let Ok(txt) = fs::read_to_string(path) else { return db };
@@ -138,6 +178,23 @@ fn apply_config(c: &mut Config, b: &Json, validate_qris: bool) -> Result<(), Str
     if let Some(v) = b.get("uniqueCode").and_then(|v| v.as_bool()) { c.unique_code = v; }
     if let Some(v) = b.get("tts").and_then(|v| v.as_bool()) { c.tts = v; }
     if b.get("alertSeconds").is_some() { c.alert_seconds = num("alertSeconds").unwrap_or(8).clamp(3, 60); }
+    // HTML/CSS kustom: baris baru dipertahankan, batas 20.000 karakter
+    let code = |k: &str| b.get(k).and_then(|v| v.as_string()).map(|v| v.replace('\0', "").trim().to_string());
+    if let Some(v) = code("alertHtml") {
+        if v.chars().count() > 20_000 { return Err("HTML alert terlalu panjang (maks 20.000 karakter)".into()); }
+        c.alert_html = v;
+    }
+    if let Some(v) = code("alertCss") {
+        if v.chars().count() > 20_000 { return Err("CSS alert terlalu panjang (maks 20.000 karakter)".into()); }
+        c.alert_css = v;
+    }
+    let flt = |k: &str| b.get(k).and_then(|v| v.as_f64()).filter(|x| x.is_finite());
+    if let Some(v) = b.get("ttsVoice").and_then(|v| v.as_string()) { c.tts_voice = clean(&v, 200); }
+    if let Some(v) = flt("ttsRate") { c.tts_rate = v.clamp(0.5, 2.0); }
+    if let Some(v) = flt("ttsPitch") { c.tts_pitch = v.clamp(0.0, 2.0); }
+    if let Some(v) = flt("ttsVolume") { c.tts_volume = v.clamp(0.0, 1.0); }
+    if let Some(v) = b.get("ttsText").and_then(|v| v.as_string()) { c.tts_text = clean(&v, 300); }
+    if let Some(v) = b.get("beep").and_then(|v| v.as_bool()) { c.beep = v; }
     Ok(())
 }
 
@@ -148,6 +205,7 @@ struct App {
     admin_clients: Mutex<Vec<TcpStream>>,
     overlay_clients: Mutex<Vec<TcpStream>>,
     sessions: Mutex<HashMap<String, i64>>, // token -> kedaluwarsa (ms)
+    voices: Mutex<Json>,                   // daftar suara TTS yang tersedia di overlay (OBS)
 }
 
 impl App {
@@ -195,8 +253,17 @@ impl App {
             self.emit(true, "update", &obj(vec![]));
         }
     }
+    // Pengaturan yang dikirim ke overlay (kolom kosong diisi bawaan)
     fn overlay_cfg(c: &Config) -> Json {
-        obj(vec![("tts", Json::Bool(c.tts)), ("alertSeconds", n(c.alert_seconds))])
+        let or = |v: &str, d: &str| if v.trim().is_empty() { d.to_string() } else { v.to_string() };
+        obj(vec![
+            ("tts", Json::Bool(c.tts)), ("alertSeconds", n(c.alert_seconds)),
+            ("alertHtml", s(&or(&c.alert_html, DEFAULT_ALERT_HTML))),
+            ("alertCss", s(&or(&c.alert_css, DEFAULT_ALERT_CSS))),
+            ("ttsVoice", s(&c.tts_voice)), ("ttsRate", Json::Num(c.tts_rate)),
+            ("ttsPitch", Json::Num(c.tts_pitch)), ("ttsVolume", Json::Num(c.tts_volume)),
+            ("ttsText", s(&or(&c.tts_text, DEFAULT_TTS_TEXT))), ("beep", Json::Bool(c.beep)),
+        ])
     }
 }
 
@@ -505,6 +572,10 @@ fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body:
         let paid: Vec<&Donation> = db.donations.iter().filter(|d| d.status == "paid").collect();
         return Ok(Resp::Json(200, obj(vec![
             ("overlayKey", s(&db.admin_key)),
+            ("overlayVoices", app.voices.lock().unwrap().clone()),
+            ("defaults", obj(vec![
+                ("alertHtml", s(DEFAULT_ALERT_HTML)), ("alertCss", s(DEFAULT_ALERT_CSS)), ("ttsText", s(DEFAULT_TTS_TEXT)),
+            ])),
             ("hasPassword", Json::Bool(!db.password_hash.is_empty())),
             ("config", db.config.to_json()),
             ("qrisInfo", info),
@@ -521,6 +592,21 @@ fn route(app: &App, method: &str, path: &str, q: &HashMap<String, String>, body:
         drop(db);
         app.emit(false, "config", &cfg);
         return Ok(Resp::Json(200, obj(vec![("ok", Json::Bool(true))])));
+    }
+    // Overlay (OBS) melaporkan suara TTS yang tersedia di komputernya
+    if post && path == "/api/admin/voices" {
+        let b = parse_body()?;
+        let list: Vec<Json> = b.get("voices").and_then(|v| v.as_arr()).map(|a| {
+            a.iter().take(300).filter_map(|v| {
+                let name = clean(&v.get("name")?.as_string()?, 200);
+                if name.is_empty() { return None; }
+                let lang = clean(&v.get("lang").and_then(|x| x.as_string()).unwrap_or_default(), 20);
+                Some(obj(vec![("name", s(&name)), ("lang", s(&lang))]))
+            }).collect()
+        }).unwrap_or_default();
+        *app.voices.lock().unwrap() = Json::Arr(list);
+        app.emit(true, "voices", &obj(vec![]));
+        return Ok(Resp::Json(200, ok_json()));
     }
     if post && path == "/api/admin/test" {
         app.emit(false, "alert", &obj(vec![
@@ -576,6 +662,7 @@ fn main() {
         admin_clients: Mutex::new(vec![]),
         overlay_clients: Mutex::new(vec![]),
         sessions: Mutex::new(HashMap::new()),
+        voices: Mutex::new(Json::Arr(vec![])),
     });
     { let db = app.db.lock().unwrap(); app.save(&db); }
 

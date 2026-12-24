@@ -33,6 +33,15 @@
   .acts { display:flex; flex-direction:column; gap:6px; }
   .links { font-size:12px; color:var(--muted); word-break:break-all; line-height:1.6; } .links code { color:var(--text); }
   .empty { color:var(--muted); font-size:14px; padding:20px 0; text-align:center; }
+  .rightcol { display:grid; gap:16px; align-content:start; }
+  .help { font-size:12px; color:var(--muted); line-height:1.6; margin-top:6px; }
+  .help code { color:var(--text); background:#0f1115; padding:1px 5px; border-radius:4px; }
+  textarea.code { min-height:180px; white-space:pre; tab-size:2; }
+  #preview { width:100%; height:240px; border:1px solid var(--line); border-radius:10px; margin-top:8px;
+    background: repeating-conic-gradient(#20232b 0% 25%, #2a2e38 0% 50%) 50% / 24px 24px; }
+  select { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#0f1115; color:var(--text); font-size:14px; }
+  input[type=range] { padding:0; }
+  .rangeval { float:right; color:var(--text); }
 </style>
 </head>
 <body>
@@ -55,7 +64,6 @@
         <div><label>Durasi alert (detik)</label><input id="alertSeconds" type="number"></div>
       </div>
       <label class="check"><input type="checkbox" id="uniqueCode"> Kode unik (+Rp1–99) biar gampang cocokin mutasi</label>
-      <label class="check"><input type="checkbox" id="tts"> Bacakan pesan (TTS) di overlay</label>
       <div style="margin-top:14px" class="row"><button class="pri" id="save">Simpan</button><button id="test">Tes alert</button></div>
       <div class="msg" id="msg"></div>
     </div>
@@ -73,6 +81,7 @@
     </div>
   </div>
 
+  <div class="rightcol">
   <div class="card">
     <div class="stats">
       <div class="stat"><b id="sCount">0</b><span>donasi masuk</span></div>
@@ -82,6 +91,52 @@
       <button data-f="pending" class="on">Menunggu</button><button data-f="paid">Diterima</button><button data-f="all">Semua</button>
     </div>
     <div id="list"></div>
+  </div>
+
+  <div class="card">
+    <h2>Tampilan alert</h2>
+    <label>HTML</label>
+    <textarea id="alertHtml" class="code" spellcheck="false"></textarea>
+    <div class="help">
+      Placeholder: <code>{{name}}</code> nama donatur, <code>{{amount}}</code> nominal (Rp15.004),
+      <code>{{amount_number}}</code> angka saja (15004), <code>{{message}}</code> pesan.
+      Isi dari donatur otomatis diamankan (tidak bisa menyisipkan kode). Script di HTML tidak dijalankan.
+    </div>
+    <label>CSS</label>
+    <textarea id="alertCss" class="code" spellcheck="false"></textarea>
+    <div class="help">Alert dibungkus <code>#alert</code>; class <code>.show</code> ditambahkan saat alert tampil (pakai untuk animasi masuk/keluar).</div>
+    <label>Pratinjau</label>
+    <iframe id="preview" sandbox title="Pratinjau alert"></iframe>
+    <div style="margin-top:12px" class="row">
+      <button class="pri" id="lookSave">Simpan tampilan</button>
+      <button id="lookTest">Simpan &amp; tes di OBS</button>
+      <button id="lookReset">Kembalikan bawaan</button>
+    </div>
+    <div class="msg" id="lookMsg"></div>
+  </div>
+
+  <div class="card">
+    <h2>Suara (TTS)</h2>
+    <label class="check"><input type="checkbox" id="tts"> Bacakan donasi dengan suara</label>
+    <label class="check"><input type="checkbox" id="beep"> Bunyi "ting" saat alert muncul</label>
+    <label>Pilihan suara</label>
+    <select id="ttsVoice"></select>
+    <div class="help" id="voiceHelp"></div>
+    <label>Kecepatan <span class="rangeval" id="ttsRateVal"></span></label>
+    <input type="range" id="ttsRate" min="0.5" max="2" step="0.1">
+    <label>Nada <span class="rangeval" id="ttsPitchVal"></span></label>
+    <input type="range" id="ttsPitch" min="0" max="2" step="0.1">
+    <label>Volume <span class="rangeval" id="ttsVolumeVal"></span></label>
+    <input type="range" id="ttsVolume" min="0" max="1" step="0.05">
+    <label>Kalimat yang dibacakan</label>
+    <input id="ttsText">
+    <div class="help">Placeholder sama: <code>{{name}}</code> <code>{{amount}}</code> <code>{{message}}</code>. Kosongkan untuk kalimat bawaan.</div>
+    <div style="margin-top:12px" class="row">
+      <button class="pri" id="voiceSave">Simpan suara</button>
+      <button id="voiceTest">Simpan &amp; tes di OBS</button>
+    </div>
+    <div class="msg" id="voiceMsg"></div>
+  </div>
   </div>
 </div>
 <script>
@@ -103,7 +158,8 @@ async function load() {
   const c = state.config;
   if (!loadedConfig) {
     $("qris").value = c.qris; $("streamerName").value = c.streamerName; $("minAmount").value = c.minAmount;
-    $("maxAmount").value = c.maxAmount; $("alertSeconds").value = c.alertSeconds; $("uniqueCode").checked = c.uniqueCode; $("tts").checked = c.tts;
+    $("maxAmount").value = c.maxAmount; $("alertSeconds").value = c.alertSeconds; $("uniqueCode").checked = c.uniqueCode;
+    fillLookForm(c); fillVoiceForm(c);
     loadedConfig = true;
   }
   const qi = state.qrisInfo;
@@ -140,7 +196,7 @@ $("save").onclick = async () => {
   $("msg").className = "msg"; $("msg").textContent = "";
   try {
     await api("/api/admin/config", { qris: $("qris").value, streamerName: $("streamerName").value, minAmount: $("minAmount").value,
-      maxAmount: $("maxAmount").value, alertSeconds: $("alertSeconds").value, uniqueCode: $("uniqueCode").checked, tts: $("tts").checked });
+      maxAmount: $("maxAmount").value, alertSeconds: $("alertSeconds").value, uniqueCode: $("uniqueCode").checked });
     $("msg").className = "msg s"; $("msg").textContent = "Tersimpan"; loadedConfig = false; load();
   } catch (e) { $("msg").className = "msg e"; $("msg").textContent = e.message; }
 };
@@ -182,7 +238,91 @@ $("logout").onclick = async () => {
 };
 
 const es = new EventSource(withKey("/api/events?role=admin"));
+// ---------- Tampilan alert ----------
+const sample = { name: "Budi", total: 15004, message: "Semangat streamingnya! 🎉" };
+function fillTpl(tpl, d) {
+  const v = { name: d.name, amount: rp(d.total), amount_number: String(d.total), message: d.message };
+  return String(tpl).replace(/\{\{\s*(name|amount_number|amount|message)\s*\}\}/g, (_, k) => esc(v[k]));
+}
+function fillLookForm(c) {
+  $("alertHtml").value = c.alertHtml || state.defaults.alertHtml;
+  $("alertCss").value = c.alertCss || state.defaults.alertCss;
+  renderPreview();
+}
+let pvTimer;
+function renderPreview() {
+  clearTimeout(pvTimer);
+  pvTimer = setTimeout(() => {
+    const css = $("alertCss").value.replace(/<\/style/gi, "<\\/style");
+    $("preview").srcdoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:transparent;overflow:hidden}</style>`
+      + `<style>${css}</style></head><body><div id="alert" class="show">${fillTpl($("alertHtml").value, sample)}</div></body></html>`;
+  }, 250);
+}
+$("alertHtml").oninput = renderPreview;
+$("alertCss").oninput = renderPreview;
+async function saveLook(test) {
+  $("lookMsg").className = "msg"; $("lookMsg").textContent = "";
+  try {
+    // kalau sama persis dengan bawaan, simpan kosong (ikut bawaan kalau nanti bawaan diperbarui)
+    const h = $("alertHtml").value.trim() === state.defaults.alertHtml.trim() ? "" : $("alertHtml").value;
+    const c = $("alertCss").value.trim() === state.defaults.alertCss.trim() ? "" : $("alertCss").value;
+    await api("/api/admin/config", { alertHtml: h, alertCss: c });
+    if (test) await api("/api/admin/test", {});
+    $("lookMsg").className = "msg s"; $("lookMsg").textContent = test ? "Tersimpan, alert tes dikirim ke OBS" : "Tersimpan";
+  } catch (e) { $("lookMsg").className = "msg e"; $("lookMsg").textContent = e.message; }
+}
+$("lookSave").onclick = () => saveLook(false);
+$("lookTest").onclick = () => saveLook(true);
+$("lookReset").onclick = () => {
+  if (!confirm("Kembalikan HTML & CSS ke tampilan bawaan?")) return;
+  $("alertHtml").value = state.defaults.alertHtml; $("alertCss").value = state.defaults.alertCss;
+  renderPreview(); saveLook(false);
+};
+
+// ---------- Suara ----------
+function showRange(id) { $(id + "Val").textContent = Number($(id).value).toFixed(id === "ttsVolume" ? 2 : 1); }
+["ttsRate", "ttsPitch", "ttsVolume"].forEach(id => $(id).oninput = () => showRange(id));
+let chosenVoice = "";
+function fillVoiceForm(c) {
+  $("tts").checked = c.tts; $("beep").checked = c.beep;
+  $("ttsRate").value = c.ttsRate; $("ttsPitch").value = c.ttsPitch; $("ttsVolume").value = c.ttsVolume;
+  ["ttsRate", "ttsPitch", "ttsVolume"].forEach(showRange);
+  $("ttsText").value = c.ttsText || ""; $("ttsText").placeholder = state.defaults.ttsText;
+  chosenVoice = c.ttsVoice || "";
+  renderVoices();
+}
+function renderVoices() {
+  if ($("ttsVoice").options.length) chosenVoice = $("ttsVoice").value;
+  let list = (state && state.overlayVoices) || [], fromObs = true;
+  if (!list.length && "speechSynthesis" in window) {
+    list = speechSynthesis.getVoices().map(v => ({ name: v.name, lang: v.lang })); fromObs = false;
+  }
+  list = list.slice().sort((a, b) => (/^id/i.test(b.lang) - /^id/i.test(a.lang)) || a.name.localeCompare(b.name));
+  let html = `<option value="">Otomatis (suara bahasa Indonesia)</option>`;
+  html += list.map(v => `<option value="${esc(v.name)}">${esc(v.name)} — ${esc(v.lang)}</option>`).join("");
+  if (chosenVoice && !list.some(v => v.name === chosenVoice)) html += `<option value="${esc(chosenVoice)}">${esc(chosenVoice)} (tidak ditemukan di OBS)</option>`;
+  $("ttsVoice").innerHTML = html;
+  $("ttsVoice").value = chosenVoice;
+  $("voiceHelp").textContent = fromObs
+    ? `${list.length} suara terdeteksi di overlay OBS. Suara bertanda "id-ID" berbahasa Indonesia.`
+    : "Daftar suara dari OBS belum masuk, jadi yang tampil suara dari browser ini (bisa beda dengan OBS). Buka/refresh overlay di OBS supaya daftar suaranya muncul.";
+}
+if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => { if (state) renderVoices(); };
+async function saveVoice(test) {
+  $("voiceMsg").className = "msg"; $("voiceMsg").textContent = "";
+  try {
+    await api("/api/admin/config", { tts: $("tts").checked, beep: $("beep").checked, ttsVoice: $("ttsVoice").value,
+      ttsRate: Number($("ttsRate").value), ttsPitch: Number($("ttsPitch").value), ttsVolume: Number($("ttsVolume").value),
+      ttsText: $("ttsText").value });
+    if (test) await api("/api/admin/test", {});
+    $("voiceMsg").className = "msg s"; $("voiceMsg").textContent = test ? "Tersimpan, alert tes dikirim ke OBS" : "Tersimpan";
+  } catch (e) { $("voiceMsg").className = "msg e"; $("voiceMsg").textContent = e.message; }
+}
+$("voiceSave").onclick = () => saveVoice(false);
+$("voiceTest").onclick = () => saveVoice(true);
+
 es.addEventListener("update", load);
+es.addEventListener("voices", async () => { try { state = await api("/api/admin/state"); renderVoices(); } catch {} });
 load();
 </script>
 </body>
